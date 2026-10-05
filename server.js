@@ -2879,7 +2879,7 @@ app.get("/api/mpesa/account", async (req, res) => {
 app.post("/api/mpesa/deposit", async (req, res) => {
   const gate = await requireVipCaller(req);
   if (gate.error) return res.status(gate.status).json({ error: gate.error });
-  const { db, userId, phone } = gate.caller;
+  const { db, userId, depositPhone } = gate.caller;
 
   const parsed = readAmountMinor(parseBody(req), MIN_DEMO_DEPOSIT_MINOR);
   if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
@@ -2926,7 +2926,7 @@ app.post("/api/mpesa/deposit", async (req, res) => {
   const { data: eventId, error: startError } = await db.rpc("deposit_start", {
     p_user: userId,
     p_amount: amountMinor,
-    p_phone: phone,
+    p_phone: depositPhone,
   });
 
   if (startError || typeof eventId !== "string") {
@@ -2953,7 +2953,7 @@ app.post("/api/mpesa/deposit", async (req, res) => {
   }
 
   // An M-PESA-style confirmation, quoting the handset's new balance.
-  smsDeposit({ db, userId, phone, reference, amountMinor, balanceMinor });
+  smsDeposit({ db, userId, phone: depositPhone, reference, amountMinor, balanceMinor });
   return res.json({ id: eventId, reference, balanceMinor });
 });
 
@@ -2972,7 +2972,7 @@ app.post("/api/mpesa/deposit", async (req, res) => {
 app.post("/api/mpesa/withdraw", async (req, res) => {
   const gate = await requireVipCaller(req);
   if (gate.error) return res.status(gate.status).json({ error: gate.error });
-  const { db, userId, phone } = gate.caller;
+  const { db, userId, depositPhone } = gate.caller;
 
   const eventId = String(parseBody(req)?.eventId ?? "");
   if (!eventId) return res.status(400).json({ error: "Missing withdrawal id" });
@@ -3036,7 +3036,7 @@ app.post("/api/mpesa/withdraw", async (req, res) => {
     return res.status(500).json({ error: "Could not complete the withdrawal" });
   }
 
-  smsWithdrawal({ db, userId, phone, reference, amountMinor, balanceMinor });
+  smsWithdrawal({ db, userId, phone: depositPhone, reference, amountMinor, balanceMinor });
   return res.json({ reference, balanceMinor });
 });
 

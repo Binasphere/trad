@@ -264,7 +264,7 @@ export async function requireVipCaller(req) {
 
   const { data: profile } = await client
     .from("profiles")
-    .select("phone, username, live_tier")
+    .select("phone, deposit_phone, username, live_tier")
     .eq("id", auth.user.id)
     .maybeSingle();
 
@@ -284,6 +284,8 @@ export async function requireVipCaller(req) {
       db: client,
       userId: auth.user.id,
       phone: profile.phone ?? "",
+      // Where VIP texts go: the saved deposit number, else the registered one.
+      depositPhone: profile.deposit_phone || profile.phone || "",
       username: profile.username ?? null,
     },
   };
