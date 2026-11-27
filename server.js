@@ -2040,6 +2040,147 @@ app.get("/api/admin/withdrawals", async (req, res) => {
   return res.json({ withdrawals });
 });
 
+// --- GET /api/admin/deposits — every deposit, filtered ----------------------
+
+/**
+ * Read-only. Lists deposit events with the depositor's profile, narrowed by:
+ *
+ *   site    — one domain, or absent for all
+ *   status  — PENDING | COMPLETED | FAILED, or absent for all
+ *   demo    — "real" (default) | "demo" | "all"; demo rows are the VIP
+ *             prop's balances and are left out of real-money figures
+ *   from/to — ISO dates (YYYY-MM-DD), inclusive, on created_at (UTC)
+ *   q       — phone, M-Pesa reference, or username
+ *
+ * Nothing here moves money or changes a row. Totals are computed over the
+ * rows returned; `truncated` says when the cap cut the list short, so a
+ * figure is never quietly a partial one.
+ */
+const DEPOSITS_LIMIT = 1000;
+const DEPOSIT_STATUSES = new Set(["PENDING", "COMPLETED", "FAILED"]);
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+app.get("/api/admin/deposits", async (req, res) => {
+  const db = await adminGuard(req, res);
+  if (!db) return;
+  if (!requireCapability(req, res, "finance")) return;
+
+  const site = (await isSiteId(req.query.site)) ? String(req.query.site) : null;
+  const status = DEPOSIT_STATUSES.has(String(req.query.status))
+    ? String(req.query.status)
+    : null;
+  const demo = ["real", "demo", "all"].includes(String(req.query.demo))
+    ? String(req.query.demo)
+    : "real";
+  const from = ISO_DATE.test(String(req.query.from)) ? String(req.query.from) : null;
+  const to = ISO_DATE.test(String(req.query.to)) ? String(req.query.to) : null;
+  const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+
+  let select = db
+    .from("cash_events")
+    .select(
+      "id, user_id, amount_minor, bonus_minor, status, phone, reference, failure_reason, checkout_id, is_demo, created_at, settled_at, site, profiles(username, phone)",
+    )
+    .eq("kind", "DEPOSIT")
+    .order("created_at", { ascending: false })
+    .limit(DEPOSITS_LIMIT + 1);
+
+  if (site) select = select.eq("site", site);
+  if (status) select = select.eq("status", status);
+  if (demo === "real") select = select.eq("is_demo", false);
+  if (demo === "demo") select = select.eq("is_demo", true);
+  if (from) select = select.gte("created_at", `${from}T00:00:00Z`);
+  if (to) {
+    const next = new Date(`${to}T00:00:00Z`);
+    next.setUTCDate(next.getUTCDate() + 1);
+    select = select.lt("created_at", next.toISOString());
+  }
+
+  if (query) {
+    // Same escaping as the users search: wildcards and PostgREST's `or`
+    // syntax characters are dropped.
+    const safe = query.replace(/[%_,()]/g, "");
+    if (safe) {
+      const { data: matches } = await db
+        .from("profiles")
+        .select("id")
+        .ilike("username", `%${safe}%`)
+        .limit(100);
+      const ids = (matches ?? []).map((row) => row.id);
+      const clauses = [`phone.ilike.%${safe}%`, `reference.ilike.%${safe}%`];
+      if (ids.length > 0) clauses.push(`user_id.in.(${ids.join(",")})`);
+      select = select.or(clauses.join(","));
+    }
+  }
+
+  const { data, error } = await select;
+
+  if (error) {
+    return res.status(500).json({ error: error.message });
+  }
+
+  const truncated = data.length > DEPOSITS_LIMIT;
+  const rows = truncated ? data.slice(0, DEPOSITS_LIMIT) : data;
+
+  const totals = {
+    count: rows.length,
+    completedCount: 0,
+    completedMinor: 0n,
+    bonusMinor: 0n,
+    pendingCount: 0,
+    pendingMinor: 0n,
+    failedCount: 0,
+  };
+
+  const deposits = rows.map((row) => {
+    const amount = BigInt(row.amount_minor ?? 0);
+    const bonus = BigInt(row.bonus_minor ?? 0);
+    if (row.status === "COMPLETED") {
+      totals.completedCount += 1;
+      totals.completedMinor += amount;
+      totals.bonusMinor += bonus;
+    } else if (row.status === "PENDING") {
+      totals.pendingCount += 1;
+      totals.pendingMinor += amount;
+    } else {
+      totals.failedCount += 1;
+    }
+
+    return {
+      id: row.id,
+      userId: row.user_id,
+      site: row.site ?? null,
+      phone: row.phone || (row.profiles?.phone ?? ""),
+      username: row.profiles?.username ?? "—",
+      amountMinor: amount.toString(),
+      bonusMinor: bonus.toString(),
+      status:
+        row.status === "COMPLETED"
+          ? "COMPLETED"
+          : row.status === "FAILED"
+            ? "FAILED"
+            : "PENDING",
+      reference: row.reference ?? null,
+      failureReason: row.failure_reason ?? null,
+      checkoutId: row.checkout_id ?? null,
+      isDemo: Boolean(row.is_demo),
+      createdAt: row.created_at,
+      settledAt: row.settled_at,
+    };
+  });
+
+  return res.json({
+    deposits,
+    truncated,
+    totals: {
+      ...totals,
+      completedMinor: totals.completedMinor.toString(),
+      bonusMinor: totals.bonusMinor.toString(),
+      pendingMinor: totals.pendingMinor.toString(),
+    },
+  });
+});
+
 // --- PATCH /api/admin/withdrawals/:id — decide a pending request ------------
 
 /**
