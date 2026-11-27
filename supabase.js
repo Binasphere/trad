@@ -13,7 +13,7 @@ import { createClient } from "@supabase/supabase-js";
  * dashboard — never committed, even though this repository is private.
  */
 
-const FALLBACK_URL = "https://ztieoirzquejbwikcjzy.supabase.co";
+const FALLBACK_URL = "https://ihjfuowbjsqdxhfnlzdr.supabase.co";
 
 const url = () => process.env.SUPABASE_URL || FALLBACK_URL;
 const serviceRoleKey = () => process.env.SUPABASE_SERVICE_ROLE_KEY || "";
