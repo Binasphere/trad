@@ -1585,6 +1585,122 @@ app.post("/api/admin/users/:id/password", async (req, res) => {
   return res.json({ ok: true, password });
 });
 
+// --- POST /api/admin/users/:id/deposit-credit — top up from a receipt -------
+
+/**
+ * For the deposit that never arrived: the customer paid M-Pesa directly and
+ * sent us the receipt code. The admin enters that code and the amount; this
+ * credits the account through the same `deposit_start` / `deposit_settle` pair
+ * a PayHero callback uses, so the first-deposit bonus and the Deposits page
+ * behave exactly as for any other deposit.
+ *
+ *   - A PENDING deposit of the same amount for this customer is settled rather
+ *     than duplicated — that is the "stuck" case, and it clears the stuck row.
+ *   - A receipt code already attached to a COMPLETED deposit is refused (409),
+ *     so the same code cannot be credited twice, by one admin or two.
+ *
+ * The amount is whatever the admin typed: nothing here can look a receipt up at
+ * Safaricom, so the admin must check the code and amount against the M-Pesa
+ * statement first. Every credit is logged with the admin's name.
+ */
+app.post("/api/admin/users/:id/deposit-credit", async (req, res) => {
+  const db = await adminGuard(req, res);
+  if (!db) return;
+  if (!requireCapability(req, res, "finance")) return;
+
+  const body = parseBody(req) ?? {};
+  const reference = String(body.reference ?? "").trim().toUpperCase();
+  if (!/^[A-Z0-9]{8,14}$/.test(reference)) {
+    return res.status(400).json({ error: "Enter the M-Pesa receipt code, e.g. QGH7XK2L9P" });
+  }
+
+  let amountMinor;
+  try {
+    amountMinor = BigInt(String(body.amountMinor));
+  } catch {
+    return res.status(400).json({ error: "Enter the amount" });
+  }
+  if (amountMinor < MIN_DEPOSIT_MINOR || amountMinor % 100n !== 0n) {
+    return res.status(400).json({ error: "Amount must be whole shillings, at least KSh 100" });
+  }
+
+  const { data: profile } = await db
+    .from("profiles")
+    .select("id, phone, username")
+    .eq("id", req.params.id)
+    .maybeSingle();
+  if (!profile) return res.status(404).json({ error: "No such user" });
+
+  const { data: used } = await db
+    .from("cash_events")
+    .select("id, user_id")
+    .eq("kind", "DEPOSIT")
+    .eq("status", "COMPLETED")
+    .ilike("reference", reference)
+    .limit(1);
+  if (used && used.length > 0) {
+    return res.status(409).json({
+      error:
+        used[0].user_id === profile.id
+          ? "This receipt code was already credited to this account"
+          : "This receipt code was already credited to another account",
+    });
+  }
+
+  // A stuck PENDING deposit for the same amount is the one to settle.
+  const { data: pending } = await db
+    .from("cash_events")
+    .select("id")
+    .eq("user_id", profile.id)
+    .eq("kind", "DEPOSIT")
+    .eq("status", "PENDING")
+    .eq("is_demo", false)
+    .eq("amount_minor", amountMinor.toString())
+    .order("created_at", { ascending: true })
+    .limit(1);
+
+  let eventId = pending?.[0]?.id;
+  if (!eventId) {
+    const { data: started, error: startError } = await db.rpc("deposit_start", {
+      p_user: profile.id,
+      p_amount: Number(amountMinor),
+      p_phone: profile.phone || "manual",
+    });
+    if (startError || typeof started !== "string") {
+      return res.status(500).json({ error: startError?.message ?? "Could not start the credit" });
+    }
+    eventId = started;
+  }
+
+  const { data: settled, error: settleError } = await db.rpc("deposit_settle", {
+    p_event: eventId,
+    p_success: true,
+    p_reference: reference,
+    p_failure: null,
+  });
+  if (settleError || settled !== true) {
+    return res.status(409).json({ error: settleError?.message ?? "That deposit was already settled" });
+  }
+
+  const { data: done } = await db
+    .from("cash_events")
+    .select("bonus_minor")
+    .eq("id", eventId)
+    .maybeSingle();
+
+  console.warn(
+    `[admin] manual deposit credit: ${req.admin.username} credited KSh ${amountMinor / 100n} to ${profile.username || profile.id} (ref ${reference}, event ${eventId})`,
+  );
+
+  return res.json({
+    ok: true,
+    eventId,
+    amountMinor: amountMinor.toString(),
+    bonusMinor: String(done?.bonus_minor ?? 0),
+    settledPending: Boolean(pending?.[0]?.id),
+  });
+});
+
 // --- GET /api/admin/tickets — the support queue ------------------------------
 
 const TICKET_COLUMNS =
@@ -2075,6 +2191,7 @@ app.get("/api/admin/deposits", async (req, res) => {
   const from = ISO_DATE.test(String(req.query.from)) ? String(req.query.from) : null;
   const to = ISO_DATE.test(String(req.query.to)) ? String(req.query.to) : null;
   const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  const userId = /^[0-9a-f-]{36}$/i.test(String(req.query.user)) ? String(req.query.user) : null;
 
   let select = db
     .from("cash_events")
@@ -2085,6 +2202,7 @@ app.get("/api/admin/deposits", async (req, res) => {
     .order("created_at", { ascending: false })
     .limit(DEPOSITS_LIMIT + 1);
 
+  if (userId) select = select.eq("user_id", userId);
   if (site) select = select.eq("site", site);
   if (status) select = select.eq("status", status);
   if (demo === "real") select = select.eq("is_demo", false);
