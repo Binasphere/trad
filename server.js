@@ -702,7 +702,7 @@ async function adminGuard(req, res) {
 
   const { data, error } = await db
     .from("admin_users")
-    .select("id, username, full_name, role, status, password_changed_at")
+    .select("*")
     .eq("id", claim.id)
     .maybeSingle();
 
@@ -752,6 +752,86 @@ function requireSuper(req, res) {
   return requireCapability(req, res, "admins");
 }
 
+// --- Domain scope -------------------------------------------------------------
+
+/*
+ * Which domains an admin may see and touch.
+ *
+ * `admin_users.sites` (see supabase/admin-scope.sql) is a list of site ids. A
+ * super admin always has every domain. For anyone else, a list restricts them to
+ * those sites; NULL (the column default, and what every existing admin has until
+ * a super admin sets it) means no restriction, so deploying this changes nothing
+ * until accounts are scoped. An empty list means no domains at all.
+ */
+function adminScope(req) {
+  const admin = req.admin;
+  if (!admin || admin.role === "SUPER_ADMIN") return null;
+  return Array.isArray(admin.sites) ? admin.sites : null;
+}
+
+/** The site ids a list route should filter on: null = no filter. */
+function scopedSites(req, requested) {
+  const scope = adminScope(req);
+  if (!scope) return requested ? [requested] : null;
+  if (requested) return scope.includes(requested) ? [requested] : [];
+  return scope;
+}
+
+function applySites(select, list, column = "site") {
+  if (list === null) return select;
+  if (list.length === 0) return select.in(column, ["__none__"]);
+  if (list.length === 1) return select.eq(column, list[0]);
+  return select.in(column, list);
+}
+
+function siteAllowed(req, site) {
+  const scope = adminScope(req);
+  return !scope || (site != null && scope.includes(site));
+}
+
+/** For per-user routes: 404s (not 403s) a user outside the admin's domains. */
+async function userAllowed(db, req, res, userId) {
+  const scope = adminScope(req);
+  if (!scope) return true;
+  const { data } = await db.from("profiles").select("site").eq("id", userId).maybeSingle();
+  if (data && scope.includes(data.site)) return true;
+  res.status(404).json({ error: "No such user" });
+  return false;
+}
+
+/** For session routes: the host's domain must be one this admin covers. */
+async function hostAllowed(db, req, res, hostId) {
+  const scope = adminScope(req);
+  if (!scope) return true;
+  const { data } = await db.from("promo_hosts").select("site").eq("id", hostId).maybeSingle();
+  if (data && scope.includes(data.site)) return true;
+  res.status(404).json({ error: "No such host." });
+  return false;
+}
+
+/** Platform-wide pages (service health, logs) are not for a scoped admin. */
+function requireUnscoped(req, res) {
+  if (adminScope(req)) {
+    res.status(403).json({ error: "Not available to a domain-scoped admin" });
+    return false;
+  }
+  return true;
+}
+
+/** `sites` from a request body: an array of known site ids, or an error. */
+async function parseSites(value) {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (value === null) return { ok: true, value: null };
+  if (!Array.isArray(value) || value.length === 0) {
+    return { ok: false, reason: "Choose at least one domain" };
+  }
+  const ids = [...new Set(value.map(String))];
+  for (const id of ids) {
+    if (!(await isSiteId(id))) return { ok: false, reason: `Unknown domain: ${id}` };
+  }
+  return { ok: true, value: ids };
+}
+
 /**
  * Whether the console has an active super admin yet.
  *
@@ -783,6 +863,7 @@ function toAdminRow(row) {
     createdAt: row.created_at ?? null,
     lastLoginAt: row.last_login_at ?? null,
     createdByName: row.created_by_name ?? null,
+    sites: Array.isArray(row.sites) ? row.sites : null,
   };
 }
 
@@ -1037,8 +1118,9 @@ app.get("/api/admin/sites", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
 
-  const { data, error } = await db.rpc("site_totals");
+  const { data: allTotals, error } = await db.rpc("site_totals");
   if (error) return res.status(500).json({ error: error.message });
+  const data = (allTotals ?? []).filter((row) => siteAllowed(req, row.site));
 
   const money = roleCan(req.admin.role, "finance");
 
@@ -1093,7 +1175,7 @@ app.get("/api/admin/overview", async (req, res) => {
 
   return res.json({
     days,
-    sites: (totals.data ?? []).map((row) => ({
+    sites: (totals.data ?? []).filter((row) => siteAllowed(req, row.site)).map((row) => ({
       id: row.site,
       name: row.name,
       origin: row.origin,
@@ -1109,7 +1191,7 @@ app.get("/api/admin/overview", async (req, res) => {
       pendingMinor: String(row.pending_minor ?? 0),
       withdrawalMinor: String(row.withdrawal_minor ?? 0),
     })),
-    daily: (series.data ?? []).map((row) => ({
+    daily: (series.data ?? []).filter((row) => siteAllowed(req, row.site)).map((row) => ({
       day: row.day,
       site: row.site,
       depositMinor: String(row.deposit_minor ?? 0),
@@ -1197,10 +1279,20 @@ app.get("/api/admin/admins", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
 
+  if (!requireSuper(req, res)) return;
+
   const { data, error } = await db.rpc("admin_roster");
   if (error) return res.status(500).json({ error: error.message });
 
-  return res.json({ admins: (data ?? []).map(toAdminRow) });
+  // `sites` is not part of the roster function; read it alongside. If the
+  // column has not been added yet this query errors and every admin shows as
+  // unrestricted, which is what they are.
+  const { data: scopes } = await db.from("admin_users").select("id, sites");
+  const byId = new Map((scopes ?? []).map((row) => [row.id, row.sites]));
+
+  return res.json({
+    admins: (data ?? []).map((row) => toAdminRow({ ...row, sites: byId.get(row.id) ?? null })),
+  });
 });
 
 // --- POST /api/admin/admins — create one ------------------------------------
@@ -1219,16 +1311,23 @@ app.post("/api/admin/admins", async (req, res) => {
   const role = ADMIN_ROLES.includes(body.role) ? body.role : "SESSION_MANAGER";
   const { username, fullName, password } = check.value;
 
+  const scope = await parseSites(body.sites);
+  if (!scope.ok) return res.status(400).json({ error: scope.reason });
+  // Super admins see every domain regardless; for anyone else an unscoped
+  // account is a deliberate choice, so the console always sends a list.
+  const insertRow = {
+    username,
+    full_name: fullName,
+    password_hash: hashPassword(password),
+    role,
+    created_by: req.admin.id,
+  };
+  if (scope.value !== undefined) insertRow.sites = role === "SUPER_ADMIN" ? null : scope.value;
+
   const { data, error } = await db
     .from("admin_users")
-    .insert({
-      username,
-      full_name: fullName,
-      password_hash: hashPassword(password),
-      role,
-      created_by: req.admin.id,
-    })
-    .select("id, username, full_name, role, status, created_at, last_login_at")
+    .insert(insertRow)
+    .select("*")
     .maybeSingle();
 
   if (error) {
@@ -1297,6 +1396,12 @@ app.patch("/api/admin/admins/:id", async (req, res) => {
     patch.full_name = fullName;
   }
 
+  if (body.sites !== undefined) {
+    const scope = await parseSites(body.sites);
+    if (!scope.ok) return res.status(400).json({ error: scope.reason });
+    patch.sites = scope.value;
+  }
+
   if (body.password !== undefined) {
     const check = validatePassword(body.password);
     if (!check.ok) return res.status(400).json({ error: check.reason });
@@ -1312,7 +1417,7 @@ app.patch("/api/admin/admins/:id", async (req, res) => {
     .from("admin_users")
     .update(patch)
     .eq("id", id)
-    .select("id, username, full_name, role, status, created_at, last_login_at")
+    .select("*")
     .maybeSingle();
 
   if (error) {
@@ -1419,7 +1524,8 @@ app.get("/api/admin/users", async (req, res) => {
   if (!requireCapability(req, res, "finance")) return;
 
   const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
-  const filter = (await isSiteId(req.query.site)) ? String(req.query.site) : null;
+  const requested = (await isSiteId(req.query.site)) ? String(req.query.site) : null;
+  const filter = scopedSites(req, requested);
 
   let select = db
     .from("profiles")
@@ -1427,7 +1533,7 @@ app.get("/api/admin/users", async (req, res) => {
     .order("created_at", { ascending: false })
     .limit(USERS_PAGE_SIZE);
 
-  if (filter) select = select.eq("site", filter);
+  select = applySites(select, filter);
 
   if (query) {
     // `%` and `_` are wildcards in ILIKE; escaping them keeps a search for
@@ -1471,6 +1577,7 @@ app.patch("/api/admin/users/:id", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
   if (!requireCapability(req, res, "finance")) return;
+  if (!(await userAllowed(db, req, res, req.params.id))) return;
 
   const body = parseBody(req) ?? {};
   const userId = req.params.id;
@@ -1567,6 +1674,7 @@ app.post("/api/admin/users/:id/password", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
   if (!requireCapability(req, res, "finance")) return;
+  if (!(await userAllowed(db, req, res, req.params.id))) return;
 
   // Ten characters from an alphabet without look-alikes (no 0/O, 1/l/I), so
   // it survives being read out over a phone call.
@@ -1607,6 +1715,7 @@ app.post("/api/admin/users/:id/deposit-credit", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
   if (!requireCapability(req, res, "finance")) return;
+  if (!(await userAllowed(db, req, res, req.params.id))) return;
 
   const body = parseBody(req) ?? {};
   const reference = String(body.reference ?? "").trim().toUpperCase();
@@ -1735,7 +1844,7 @@ app.get("/api/admin/tickets", async (req, res) => {
   if (!db) return;
   if (!requireCapability(req, res, "finance")) return;
 
-  const filter = (await isSiteId(req.query.site)) ? String(req.query.site) : null;
+  const filter = scopedSites(req, (await isSiteId(req.query.site)) ? String(req.query.site) : null);
   const status = req.query.status === "RESOLVED" ? "RESOLVED" : req.query.status === "ALL" ? null : "OPEN";
 
   let select = db
@@ -1743,7 +1852,7 @@ app.get("/api/admin/tickets", async (req, res) => {
     .select(TICKET_COLUMNS)
     .order("created_at", { ascending: false })
     .limit(200);
-  if (filter) select = select.eq("site", filter);
+  select = applySites(select, filter);
   if (status) select = select.eq("status", status);
 
   const { data, error } = await select;
@@ -1780,6 +1889,7 @@ app.patch("/api/admin/tickets/:id", async (req, res) => {
     .from("support_tickets")
     .update(patch)
     .eq("id", req.params.id)
+    .in("site", adminScope(req) ?? (await listSites()).map((site) => site.id ?? site))
     .select(TICKET_COLUMNS)
     .maybeSingle();
 
@@ -1821,6 +1931,7 @@ app.get("/api/admin/verifications", async (req, res) => {
     ? await db.from("profiles").select("id, username, phone, site").in("id", ids)
     : { data: [] };
   const byId = new Map((profiles ?? []).map((row) => [row.id, row]));
+  const visible = data.filter((row) => siteAllowed(req, byId.get(row.user_id)?.site));
 
   const bucket = db.storage.from("verification");
   const sign = async (path) => {
@@ -1829,7 +1940,7 @@ app.get("/api/admin/verifications", async (req, res) => {
   };
 
   const verifications = await Promise.all(
-    data.map(async (row) => {
+    visible.map(async (row) => {
       const profile = byId.get(row.user_id);
       return {
         userId: row.user_id,
@@ -1855,6 +1966,7 @@ app.patch("/api/admin/verifications/:userId", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
   if (!requireCapability(req, res, "finance")) return;
+  if (!(await userAllowed(db, req, res, req.params.userId))) return;
 
   const body = parseBody(req) ?? {};
   if (body.status !== "APPROVED" && body.status !== "REJECTED") {
@@ -1908,12 +2020,12 @@ app.get("/api/admin/chats", async (req, res) => {
 
   const ids = [...threads.keys()];
   const { data: profiles } = ids.length
-    ? await db.from("profiles").select("id, username, phone").in("id", ids)
+    ? await db.from("profiles").select("id, username, phone, site").in("id", ids)
     : { data: [] };
   const byId = new Map((profiles ?? []).map((p) => [p.id, p]));
 
   return res.json({
-    chats: [...threads.values()].map((t) => ({
+    chats: [...threads.values()].filter((t) => siteAllowed(req, byId.get(t.userId)?.site)).map((t) => ({
       ...t,
       username: byId.get(t.userId)?.username ?? null,
       phone: byId.get(t.userId)?.phone ?? null,
@@ -1925,6 +2037,7 @@ app.get("/api/admin/chats/:userId", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
   if (!requireCapability(req, res, "finance")) return;
+  if (!(await userAllowed(db, req, res, req.params.userId))) return;
 
   const { data, error } = await db
     .from("chat_messages")
@@ -1951,6 +2064,7 @@ app.post("/api/admin/chats/:userId", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
   if (!requireCapability(req, res, "finance")) return;
+  if (!(await userAllowed(db, req, res, req.params.userId))) return;
 
   const text = String(parseBody(req)?.body ?? "").trim().slice(0, 2000);
   if (!text) return res.status(400).json({ error: "Type a reply" });
@@ -1985,6 +2099,7 @@ async function probe(fn) {
 app.get("/api/admin/system", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
+  if (!requireUnscoped(req, res)) return;
   if (!requireCapability(req, res, "finance")) return;
 
   const [database, mpesaRail, lastDeposit, payhero, sms, news] = await Promise.all([
@@ -2049,6 +2164,7 @@ app.get("/api/admin/system", async (req, res) => {
 app.get("/api/admin/system/logs", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
+  if (!requireUnscoped(req, res)) return;
   if (!requireCapability(req, res, "finance")) return;
   const level = ["info", "warn", "error"].includes(req.query.level) ? req.query.level : "all";
   return res.json({ logs: recentLogs(level) });
@@ -2063,6 +2179,7 @@ app.get("/api/admin/system/logs", async (req, res) => {
 app.post("/api/admin/system/sms-test", async (req, res) => {
   const db = await adminGuard(req, res);
   if (!db) return;
+  if (!requireUnscoped(req, res)) return;
   if (!requireCapability(req, res, "finance")) return;
 
   const body = parseBody(req) ?? {};
@@ -2108,7 +2225,7 @@ app.get("/api/admin/withdrawals", async (req, res) => {
   if (!db) return;
   if (!requireCapability(req, res, "finance")) return;
 
-  const filter = (await isSiteId(req.query.site)) ? String(req.query.site) : null;
+  const filter = scopedSites(req, (await isSiteId(req.query.site)) ? String(req.query.site) : null);
 
   let select = db
     .from("cash_events")
@@ -2119,7 +2236,7 @@ app.get("/api/admin/withdrawals", async (req, res) => {
     .order("created_at", { ascending: false })
     .limit(200);
 
-  if (filter) select = select.eq("site", filter);
+  select = applySites(select, filter);
 
   const { data, error } = await select;
 
@@ -2181,7 +2298,7 @@ app.get("/api/admin/deposits", async (req, res) => {
   if (!db) return;
   if (!requireCapability(req, res, "finance")) return;
 
-  const site = (await isSiteId(req.query.site)) ? String(req.query.site) : null;
+  const siteList = scopedSites(req, (await isSiteId(req.query.site)) ? String(req.query.site) : null);
   const status = DEPOSIT_STATUSES.has(String(req.query.status))
     ? String(req.query.status)
     : null;
@@ -2203,7 +2320,7 @@ app.get("/api/admin/deposits", async (req, res) => {
     .limit(DEPOSITS_LIMIT + 1);
 
   if (userId) select = select.eq("user_id", userId);
-  if (site) select = select.eq("site", site);
+  select = applySites(select, siteList);
   if (status) select = select.eq("status", status);
   if (demo === "real") select = select.eq("is_demo", false);
   if (demo === "demo") select = select.eq("is_demo", true);
@@ -2332,6 +2449,17 @@ app.patch("/api/admin/withdrawals/:id", async (req, res) => {
     return res
       .status(400)
       .json({ error: "Enter the M-Pesa reference of the payment" });
+  }
+
+  if (adminScope(req)) {
+    const { data: event } = await db
+      .from("cash_events")
+      .select("site")
+      .eq("id", req.params.id)
+      .maybeSingle();
+    if (!event || !siteAllowed(req, event.site)) {
+      return res.status(404).json({ error: "No such withdrawal" });
+    }
   }
 
   const { data, error } = await db.rpc("withdrawal_decide", {
@@ -2832,7 +2960,11 @@ app.get("/api/admin/sessions", async (req, res) => {
   // console opens on. An unrecognised value is ignored rather than rejected —
   // the filter is a view, and a stale bookmark should show everything rather
   // than an error.
-  const filter = (await isSiteId(req.query.site)) ? String(req.query.site) : null;
+  const requestedSite = (await isSiteId(req.query.site)) ? String(req.query.site) : null;
+  const siteScope = scopedSites(req, requestedSite);
+  // The report and roster take one site at a time; a multi-site scope is
+  // fetched whole and filtered below.
+  const filter = siteScope && siteScope.length === 1 ? siteScope[0] : null;
 
   const [report, roster] = await Promise.all([
     db.rpc("promo_sessions_report", {
@@ -2858,8 +2990,12 @@ app.get("/api/admin/sessions", async (req, res) => {
   const money = roleCan(req.admin.role, "finance");
 
   return res.json({
-    sessions: (report.data ?? []).map((row) => toSessionRow(row, { money })),
-    hosts: (roster.data ?? []).map(toHostRow),
+    sessions: (report.data ?? [])
+      .filter((row) => !siteScope || siteScope.includes(row.site))
+      .map((row) => toSessionRow(row, { money })),
+    hosts: (roster.data ?? [])
+      .filter((row) => !siteScope || siteScope.includes(row.site))
+      .map(toHostRow),
     sites: await listSites(),
     /*
      * Whether this caller may manage the roster.
@@ -2903,6 +3039,7 @@ app.post("/api/admin/sessions", async (req, res) => {
   if (!hostId) {
     return res.status(400).json({ error: "Choose a host" });
   }
+  if (!(await hostAllowed(db, req, res, hostId))) return;
   if (!Number.isFinite(spend) || spend < 0) {
     return res.status(400).json({ error: "Enter what the promotion cost" });
   }
@@ -2950,6 +3087,17 @@ app.patch("/api/admin/sessions/:id", async (req, res) => {
   const body = parseBody(req) ?? {};
   if (body.action !== "END") {
     return res.status(400).json({ error: "action must be END" });
+  }
+  if (adminScope(req)) {
+    const { data: row } = await db
+      .from("promo_sessions")
+      .select("host_id")
+      .eq("id", req.params.id)
+      .maybeSingle();
+    if (!row || !(await hostAllowed(db, req, res, row.host_id))) {
+      if (!res.headersSent) res.status(404).json({ error: "No such session." });
+      return;
+    }
   }
 
   const { data, error } = await db.rpc("promo_session_end", {
