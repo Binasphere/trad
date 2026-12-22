@@ -30,16 +30,27 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 const PAYHERO_ENDPOINT = "https://backend.payhero.co.ke/api/v2/payments";
 
-const username = () => process.env.PAYHERO_USERNAME || "";
-const password = () => process.env.PAYHERO_PASSWORD || "";
-const channelId = () => Number(process.env.PAYHERO_CHANNEL_ID) || 0;
+/**
+ * Credential groups. The sites on /superadmin (venti, candix) can run on their
+ * own PayHero account so their money never mixes with the /admin sites'. A
+ * group's variables carry a suffix — PAYHERO_USERNAME_SUPER — and `group` is
+ * "SUPER" or "" (the plain, unsuffixed names). A group with no suffixed
+ * variables set falls back to the plain ones, so nothing breaks before the
+ * second account is configured.
+ */
+const pick = (name, group) =>
+  (group && process.env[`${name}_${group}`]) || process.env[name] || "";
 
-export function isPayHeroConfigured() {
-  return Boolean(username() && password() && channelId());
+const username = (group) => pick("PAYHERO_USERNAME", group);
+const password = (group) => pick("PAYHERO_PASSWORD", group);
+const channelId = (group) => Number(pick("PAYHERO_CHANNEL_ID", group)) || 0;
+
+export function isPayHeroConfigured(group = "") {
+  return Boolean(username(group) && password(group) && channelId(group));
 }
 
-function basicAuth() {
-  return `Basic ${Buffer.from(`${username()}:${password()}`).toString("base64")}`;
+function basicAuth(group) {
+  return `Basic ${Buffer.from(`${username(group)}:${password(group)}`).toString("base64")}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -82,19 +93,19 @@ export function verifyCallback(eventId, signature) {
  *
  * Resolves `{ ok: true, checkoutId }` or `{ ok: false, error }`.
  */
-export async function stkPush({ amountKes, phone, reference, callbackUrl }) {
+export async function stkPush({ amountKes, phone, reference, callbackUrl, group = "" }) {
   let response;
   try {
     response = await fetch(PAYHERO_ENDPOINT, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: basicAuth(),
+        authorization: basicAuth(group),
       },
       body: JSON.stringify({
         amount: amountKes,
         phone_number: phone,
-        channel_id: channelId(),
+        channel_id: channelId(group),
         provider: "m-pesa",
         external_reference: reference,
         callback_url: callbackUrl,
@@ -137,11 +148,11 @@ export function callbackSucceeded(payload) {
  * A read-only liveness probe: the service wallet's balance. Proves the
  * credentials and the connection without moving money.
  */
-export async function payHeroStatus() {
-  if (!isPayHeroConfigured()) return { ok: false, detail: "Not configured" };
+export async function payHeroStatus(group = "") {
+  if (!isPayHeroConfigured(group)) return { ok: false, detail: "Not configured" };
   const response = await fetch(
     "https://backend.payhero.co.ke/api/v2/wallets?wallet_type=service_wallet",
-    { headers: { Authorization: basicAuth() }, signal: AbortSignal.timeout(8000) },
+    { headers: { Authorization: basicAuth(group) }, signal: AbortSignal.timeout(8000) },
   );
   if (response.status === 401 || response.status === 403) {
     return { ok: false, detail: "Credentials refused" };

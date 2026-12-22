@@ -23,6 +23,13 @@ services:
         sync: false
       - key: PAYHERO_CHANNEL_ID
         sync: false
+      # Second PayHero account, used by venti + candix (/superadmin sites).
+      - key: PAYHERO_USERNAME_SUPER
+        sync: false
+      - key: PAYHERO_PASSWORD_SUPER
+        sync: false
+      - key: PAYHERO_CHANNEL_ID_SUPER
+        sync: false
       - key: FINNHUB_API_KEY
         sync: false
       - key: AT_USERNAME
@@ -30,6 +37,13 @@ services:
       - key: AT_API_KEY
         sync: false
       - key: AT_SENDER_ID
+        sync: false
+      # Second Africa's Talking account, used by venti + candix.
+      - key: AT_USERNAME_SUPER
+        sync: false
+      - key: AT_API_KEY_SUPER
+        sync: false
+      - key: AT_SENDER_ID_SUPER
         sync: false
       - key: SMS_LINK
         sync: false

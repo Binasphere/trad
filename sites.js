@@ -120,3 +120,14 @@ export async function isSiteId(id) {
 export function forgetSites() {
   cache = { at: 0, sites: cache.sites };
 }
+
+/**
+ * Which PayHero / Africa's Talking account a site uses. venti and candix (the
+ * /superadmin sites) run on their own accounts, read from the `_SUPER`
+ * suffixed variables; every other site uses the plain ones. See payhero.js.
+ */
+const SUPER_SITE_IDS = ["venti", "candix"];
+
+export function credGroup(siteId) {
+  return SUPER_SITE_IDS.includes(siteId) ? "SUPER" : "";
+}

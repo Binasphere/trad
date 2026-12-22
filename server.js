@@ -29,7 +29,7 @@ import {
   verifyPasscode,
 } from "./admin.js";
 import { identityEmail, normalisePhone, validateRegistration } from "./phone.js";
-import { isSiteId, listSites, resolveSite } from "./sites.js";
+import { credGroup, isSiteId, listSites, resolveSite } from "./sites.js";
 import {
   areHostsEnabled,
   hashPassword,
@@ -177,9 +177,10 @@ function publicOrigin(req) {
 
 app.get("/health", (_req, res) => {
   res.json({
-    ok: isDbConfigured() && isPayHeroConfigured(),
+    ok: isDbConfigured() && (isPayHeroConfigured() || isPayHeroConfigured("SUPER")),
     supabase: isDbConfigured(),
     payhero: isPayHeroConfigured(),
+    payheroSuper: isPayHeroConfigured("SUPER"),
     news: isNewsConfigured(),
     sms: isSmsConfigured(),
   });
@@ -513,7 +514,7 @@ app.post("/api/payments/deposit", async (req, res) => {
       .status(503)
       .json({ error: "Deposits are unavailable — Supabase is not configured." });
   }
-  if (!isPayHeroConfigured()) {
+  if (!isPayHeroConfigured() && !isPayHeroConfigured("SUPER")) {
     return res.status(503).json({
       error: "Deposits are unavailable — payment provider is not configured.",
     });
@@ -549,7 +550,7 @@ app.post("/api/payments/deposit", async (req, res) => {
   // --- To which number: the saved deposit number, else the registered one --
   const { data: profile } = await db
     .from("profiles")
-    .select("phone, deposit_phone")
+    .select("phone, deposit_phone, site")
     .eq("id", auth.user.id)
     .maybeSingle();
 
@@ -557,6 +558,14 @@ app.post("/api/payments/deposit", async (req, res) => {
     return res.status(400).json({ error: "No registered number" });
   }
   const phone = profile.deposit_phone || profile.phone;
+
+  // venti/candix collect through their own PayHero account (see sites.js).
+  const group = credGroup(profile.site);
+  if (!isPayHeroConfigured(group)) {
+    return res.status(503).json({
+      error: "Deposits are unavailable — payment provider is not configured.",
+    });
+  }
 
   // --- Book the pending event, then raise the push -------------------------
   const { data: eventId, error: startError } = await db.rpc("deposit_start", {
@@ -576,6 +585,7 @@ app.post("/api/payments/deposit", async (req, res) => {
     phone,
     reference: eventId,
     callbackUrl,
+    group,
   });
 
   if (!push.ok) {
@@ -2102,7 +2112,7 @@ app.get("/api/admin/system", async (req, res) => {
   if (!requireUnscoped(req, res)) return;
   if (!requireCapability(req, res, "finance")) return;
 
-  const [database, mpesaRail, lastDeposit, payhero, sms, news] = await Promise.all([
+  const [database, mpesaRail, lastDeposit, payhero, sms, news, payheroSuper, smsSuper] = await Promise.all([
     probe(async () => {
       const { error } = await db.from("profiles").select("id", { head: true, count: "exact" }).limit(1);
       return error ? { ok: false, detail: error.message } : { ok: true, detail: "Supabase answering" };
@@ -2130,6 +2140,8 @@ app.get("/api/admin/system", async (req, res) => {
       return isSmsSandbox() && status.ok ? { ...status, detail: `Sandbox · ${status.detail}` } : status;
     }),
     probe(newsStatus),
+    probe(() => payHeroStatus("SUPER")),
+    probe(() => smsAccountBalance("SUPER")),
   ]);
 
   return res.json({
@@ -2141,8 +2153,10 @@ app.get("/api/admin/system", async (req, res) => {
         ...payhero,
         extra: lastDeposit ? `Last deposit ${lastDeposit}` : "No completed deposit yet",
       },
+      { id: "mpesaSuper", name: "M-Pesa (PayHero) · venti + candix", ...payheroSuper },
       { id: "mpesaRail", name: "VIP M-PESA rail", ...mpesaRail },
       { id: "sms", name: "Africa's Talking", ...sms },
+      { id: "smsSuper", name: "Africa's Talking · venti + candix", ...smsSuper },
       { id: "news", name: "Market news (Finnhub)", ...news },
       {
         id: "admin",
@@ -2196,7 +2210,8 @@ app.post("/api/admin/system/sms-test", async (req, res) => {
     return res.status(400).json({ error: "Enter a balance" });
   }
 
-  const brand = await brandForSite(typeof body.site === "string" ? body.site : null);
+  const testSite = typeof body.site === "string" ? body.site : null;
+  const brand = await brandForSite(testSite);
   const message = composeSms({
     kind,
     brand,
@@ -2209,7 +2224,7 @@ app.post("/api/admin/system/sms-test", async (req, res) => {
   if (!body.send) return res.json({ message, sent: false, preview: true });
 
   console.info(`[system] test ${kind.toLowerCase()} text to +${phone} by an admin`);
-  const result = await sendSms(phone, message);
+  const result = await sendSms(phone, message, credGroup(testSite));
   return res.json({ message, ...result });
 });
 

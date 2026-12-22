@@ -29,27 +29,33 @@
  * Sell all your balances now https://venti.example
  */
 
-import { listSites } from "./sites.js";
+import { credGroup, listSites } from "./sites.js";
 
 
 // ============================================================================
 // AFRICA'S TALKING CONFIGURATION
 // ============================================================================
 
-const username = () => process.env.AT_USERNAME || "";
-const apiKey = () => process.env.AT_API_KEY || "";
-const senderId = () => process.env.AT_SENDER_ID || "";
+// Credential groups: "SUPER" reads AT_USERNAME_SUPER etc. (the /superadmin
+// sites); "" reads the plain names. A group with nothing set falls back to the
+// plain names, so nothing breaks before a second account is configured.
+const pick = (name, group) =>
+  (group && process.env[`${name}_${group}`]) || process.env[name] || "";
 
-export function isSmsConfigured() {
-  return Boolean(username() && apiKey());
+const username = (group) => pick("AT_USERNAME", group);
+const apiKey = (group) => pick("AT_API_KEY", group);
+const senderId = (group) => pick("AT_SENDER_ID", group);
+
+export function isSmsConfigured(group = "") {
+  return Boolean(username(group) && apiKey(group));
 }
 
-export function isSmsSandbox() {
-  return username() === "sandbox";
+export function isSmsSandbox(group = "") {
+  return username(group) === "sandbox";
 }
 
-const host = () =>
-  isSmsSandbox()
+const host = (group) =>
+  isSmsSandbox(group)
     ? "https://api.sandbox.africastalking.com"
     : "https://api.africastalking.com";
 
@@ -66,8 +72,8 @@ const host = () =>
  * This means a deposit or withdrawal does NOT fail simply because
  * Africa's Talking is unavailable.
  */
-export async function sendSms(phone, message) {
-  if (!isSmsConfigured()) {
+export async function sendSms(phone, message, group = "") {
+  if (!isSmsConfigured(group)) {
     console.info(
       `[sms] not configured; would have sent to +${phone}: ${message}`
     );
@@ -79,20 +85,20 @@ export async function sendSms(phone, message) {
   }
 
   const form = new URLSearchParams({
-    username: username(),
+    username: username(group),
     to: `+${phone}`,
     message,
   });
 
-  if (senderId()) {
-    form.set("from", senderId());
+  if (senderId(group)) {
+    form.set("from", senderId(group));
   }
 
   try {
-    const response = await fetch(`${host()}/version1/messaging`, {
+    const response = await fetch(`${host(group)}/version1/messaging`, {
       method: "POST",
       headers: {
-        apiKey: apiKey(),
+        apiKey: apiKey(group),
         Accept: "application/json",
         "Content-Type": "application/x-www-form-urlencoded",
       },
@@ -161,8 +167,8 @@ export async function sendSms(phone, message) {
  *
  * This also acts as a basic credentials/connectivity check.
  */
-export async function smsAccountBalance() {
-  if (!isSmsConfigured()) {
+export async function smsAccountBalance(group = "") {
+  if (!isSmsConfigured(group)) {
     return {
       ok: false,
       detail: "Not configured",
@@ -170,10 +176,10 @@ export async function smsAccountBalance() {
   }
 
   const response = await fetch(
-    `${host()}/version1/user?username=${encodeURIComponent(username())}`,
+    `${host(group)}/version1/user?username=${encodeURIComponent(username(group))}`,
     {
       headers: {
-        apiKey: apiKey(),
+        apiKey: apiKey(group),
         Accept: "application/json",
       },
       signal: AbortSignal.timeout(8000),
@@ -382,7 +388,13 @@ function notify(
   }
 ) {
   void (async () => {
-    const brand = await brandFor(db, userId);
+    const { data: owner } = await db
+      .from("profiles")
+      .select("site")
+      .eq("id", userId)
+      .maybeSingle();
+    const brand = await brandForSite(owner?.site);
+    const group = credGroup(owner?.site);
 
     const message = composeSms({
       kind,
@@ -393,7 +405,7 @@ function notify(
       balanceMinor,
     });
 
-    await sendSms(phone, message);
+    await sendSms(phone, message, group);
   })().catch((cause) =>
     console.warn(
       `[sms] ${kind.toLowerCase()} text failed: ${cause?.message}`
