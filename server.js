@@ -2112,36 +2112,51 @@ app.get("/api/admin/system", async (req, res) => {
   if (!requireUnscoped(req, res)) return;
   if (!requireCapability(req, res, "finance")) return;
 
-  const [database, mpesaRail, lastDeposit, payhero, sms, news, payheroSuper, smsSuper] = await Promise.all([
+  // ?group=super is the /superadmin console (venti + candix): its own PayHero
+  // and Africa's Talking accounts, and only its own sites' last deposit.
+  const isSuperGroup = req.query.group === "super";
+  const cred = isSuperGroup ? "SUPER" : "";
+  const groupSites = (await listSites())
+    .map((s) => s.id)
+    .filter((id) => (credGroup(id) === "SUPER") === isSuperGroup);
+
+  const [database, mpesaRail, lastDeposit, payhero, sms, news] = await Promise.all([
     probe(async () => {
       const { error } = await db.from("profiles").select("id", { head: true, count: "exact" }).limit(1);
       return error ? { ok: false, detail: error.message } : { ok: true, detail: "Supabase answering" };
     }),
     probe(async () => {
-      const { count, error } = await db
-        .from("mpesa_demo_wallet")
-        .select("user_id", { head: true, count: "exact" });
-      return error
-        ? { ok: false, detail: "Wallet table missing — run mpesa-demo.sql" }
-        : { ok: true, detail: `${count ?? 0} VIP handset${count === 1 ? "" : "s"} set up` };
+      const { data: wallets, error } = await db.from("mpesa_demo_wallet").select("user_id");
+      if (error) return { ok: false, detail: "Wallet table missing — run mpesa-demo.sql" };
+      // Count only this console's sites' handsets.
+      let count = 0;
+      const ids = (wallets ?? []).map((w) => w.user_id);
+      for (let i = 0; i < ids.length; i += 200) {
+        const { count: n } = await db
+          .from("profiles")
+          .select("id", { head: true, count: "exact" })
+          .in("id", ids.slice(i, i + 200))
+          .in("site", groupSites.length ? groupSites : ["__none__"]);
+        count += n ?? 0;
+      }
+      return { ok: true, detail: `${count} VIP handset${count === 1 ? "" : "s"} set up` };
     }),
     db
       .from("cash_events")
       .select("settled_at")
+      .in("site", groupSites.length ? groupSites : ["__none__"])
       .eq("kind", "DEPOSIT")
       .eq("status", "COMPLETED")
       .order("settled_at", { ascending: false })
       .limit(1)
       .maybeSingle()
       .then(({ data }) => data?.settled_at ?? null, () => null),
-    probe(payHeroStatus),
+    probe(() => payHeroStatus(cred)),
     probe(async () => {
-      const status = await smsAccountBalance();
-      return isSmsSandbox() && status.ok ? { ...status, detail: `Sandbox · ${status.detail}` } : status;
+      const status = await smsAccountBalance(cred);
+      return isSmsSandbox(cred) && status.ok ? { ...status, detail: `Sandbox · ${status.detail}` } : status;
     }),
     probe(newsStatus),
-    probe(() => payHeroStatus("SUPER")),
-    probe(() => smsAccountBalance("SUPER")),
   ]);
 
   return res.json({
@@ -2153,10 +2168,8 @@ app.get("/api/admin/system", async (req, res) => {
         ...payhero,
         extra: lastDeposit ? `Last deposit ${lastDeposit}` : "No completed deposit yet",
       },
-      { id: "mpesaSuper", name: "M-Pesa (PayHero) · venti + candix", ...payheroSuper },
       { id: "mpesaRail", name: "VIP M-PESA rail", ...mpesaRail },
       { id: "sms", name: "Africa's Talking", ...sms },
-      { id: "smsSuper", name: "Africa's Talking · venti + candix", ...smsSuper },
       { id: "news", name: "Market news (Finnhub)", ...news },
       {
         id: "admin",
