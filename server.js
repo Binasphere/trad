@@ -505,7 +505,7 @@ app.post("/api/support/tickets", async (req, res) => {
  * a deposit is credited when M-Pesa says it happened, not when we asked.
  */
 
-const MIN_DEPOSIT_MINOR = 10_000n; // KSh 100, matching the dialog.
+const MIN_DEPOSIT_MINOR = 20_000n; // KSh 200, matching the dialog.
 
 app.post("/api/payments/deposit", async (req, res) => {
   const db = supabaseAdmin();
@@ -540,7 +540,7 @@ app.post("/api/payments/deposit", async (req, res) => {
   }
 
   if (amountMinor < MIN_DEPOSIT_MINOR) {
-    return res.status(400).json({ error: "Minimum deposit is KSh 100" });
+    return res.status(400).json({ error: "Minimum deposit is KSh 200" });
   }
   if (amountMinor % 100n !== 0n) {
     // M-Pesa moves whole shillings; a 50-cent remainder could never settle.
