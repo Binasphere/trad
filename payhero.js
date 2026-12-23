@@ -38,8 +38,12 @@ const PAYHERO_ENDPOINT = "https://backend.payhero.co.ke/api/v2/payments";
  * variables set falls back to the plain ones, so nothing breaks before the
  * second account is configured.
  */
+// Once a group has its own PAYHERO_USERNAME it uses ONLY its own variables: an unset
+// _SUPER value stays empty rather than quietly borrowing the other account's.
 const pick = (name, group) =>
-  (group && process.env[`${name}_${group}`]) || process.env[name] || "";
+  group && process.env[`PAYHERO_USERNAME_${group}`]
+    ? process.env[`${name}_${group}`] || ""
+    : process.env[name] || "";
 
 const username = (group) => pick("PAYHERO_USERNAME", group);
 const password = (group) => pick("PAYHERO_PASSWORD", group);

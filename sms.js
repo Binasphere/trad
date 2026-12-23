@@ -39,8 +39,12 @@ import { credGroup, listSites } from "./sites.js";
 // Credential groups: "SUPER" reads AT_USERNAME_SUPER etc. (the /superadmin
 // sites); "" reads the plain names. A group with nothing set falls back to the
 // plain names, so nothing breaks before a second account is configured.
+// Once a group has its own AT_USERNAME it uses ONLY its own variables: an unset
+// _SUPER value stays empty rather than quietly borrowing the other account's.
 const pick = (name, group) =>
-  (group && process.env[`${name}_${group}`]) || process.env[name] || "";
+  group && process.env[`AT_USERNAME_${group}`]
+    ? process.env[`${name}_${group}`] || ""
+    : process.env[name] || "";
 
 const username = (group) => pick("AT_USERNAME", group);
 const apiKey = (group) => pick("AT_API_KEY", group);
